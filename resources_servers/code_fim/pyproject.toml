@@ -1,0 +1,29 @@
+
+
+[project]
+name = "code-fim"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "nemo-gym[dev]",
+    "human-eval-infilling",
+]
+
+[build-system]
+build-backend = "setuptools.build_meta"
+requires = ["setuptools>=61"]
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = ["code_fim"]
+
+[tool.uv.sources]
+nemo-gym = { path = "../..", editable = true }
+human-eval-infilling = { git = "https://github.com/wasiahmad/human-eval-infilling.git" }
+
+# The upstream human-eval-infilling setup.py imports `pkg_resources` (no
+# pyproject.toml, no PEP 518 build deps declared). On modern setuptools
+# `pkg_resources` is split out and not a build-time dependency by default,
+# so the build env needs an older setuptools.
+[tool.uv.extra-build-dependencies]
+human-eval-infilling = ["setuptools<81"]
