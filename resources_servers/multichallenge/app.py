@@ -68,6 +68,10 @@ class MultiChallengeConfig(BaseResourcesServerConfig):
         default=None,
         description="Extra chat-completions body fields (e.g. reasoning_effort, chat_template_kwargs) merged into every judge request",
     )
+    judge_api_key: Optional[str] = Field(
+        default=None,
+        description="API key sent as `Authorization: Bearer <key>` to judge_server_url; None sends no key",
+    )
 
     # Aggregation mode for combining rubric scores
     aggregation_mode: AggregationMode = Field(
@@ -124,7 +128,7 @@ class MultiChallengeServer(_OriginalMultiChallengeServer):
 
     def setup_webserver(self):
         normalized = _validate_and_setup_judge_endpoint(
-            "multichallenge", self.config.judge_server_url, self.config.judge_model
+            "multichallenge", self.config.judge_server_url, self.config.judge_model, api_key=self.config.judge_api_key
         )
         self._judge_chat_completions_url = f"{normalized}/v1/chat/completions"
         return super().setup_webserver()
@@ -161,7 +165,9 @@ class MultiChallengeServer(_OriginalMultiChallengeServer):
             self.config.judge_model,
             extra_body=self.config.judge_extra_body,
         )
-        response_json = await _post_chat_completions("multichallenge", self._judge_chat_completions_url, payload)
+        response_json = await _post_chat_completions(
+            "multichallenge", self._judge_chat_completions_url, payload, api_key=self.config.judge_api_key
+        )
         judge_text = _extract_chat_completion_text(response_json)
 
         # Extract verdict

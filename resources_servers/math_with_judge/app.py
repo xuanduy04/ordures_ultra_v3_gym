@@ -91,6 +91,10 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
         default=None,
         description="Extra chat-completions body fields (e.g. reasoning_effort, chat_template_kwargs) merged into every judge request",
     )
+    judge_api_key: Optional[str] = Field(
+        default=None,
+        description="API key sent as `Authorization: Bearer <key>` to judge_server_url; None sends no key",
+    )
 
     should_use_judge: bool = True
     library_verifier_timeout_seconds: PositiveFloat = 10.0
@@ -117,7 +121,7 @@ class LibraryJudgeMathResourcesServer(_OriginalLibraryJudgeMathResourcesServer):
         if not self.config.should_use_judge:
             return super().setup_webserver()
         normalized = _validate_and_setup_judge_endpoint(
-            "math_with_judge", self.config.judge_server_url, self.config.judge_model
+            "math_with_judge", self.config.judge_server_url, self.config.judge_model, api_key=self.config.judge_api_key
         )
         self._judge_chat_completions_url = f"{normalized}/v1/chat/completions"
         return super().setup_webserver()
@@ -146,7 +150,9 @@ class LibraryJudgeMathResourcesServer(_OriginalLibraryJudgeMathResourcesServer):
         payload = _build_chat_completions_payload(
             responses_create_params, msgs, self.config.judge_model, extra_body=self.config.judge_extra_body
         )
-        response_json = await _post_chat_completions("math_with_judge", self._judge_chat_completions_url, payload)
+        response_json = await _post_chat_completions(
+            "math_with_judge", self._judge_chat_completions_url, payload, api_key=self.config.judge_api_key
+        )
         judge_text = _extract_chat_completion_text(response_json)
 
         judge_response = _build_judge_response(judge_text, self.config.judge_model)

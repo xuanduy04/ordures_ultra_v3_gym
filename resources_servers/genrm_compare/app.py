@@ -117,6 +117,10 @@ class GenRMCompareConfig(BaseResourcesServerConfig):
         default=None,
         description="Extra chat-completions body fields (e.g. reasoning_effort, chat_template_kwargs) merged into every GenRM request",
     )
+    genrm_api_key: Optional[str] = Field(
+        default=None,
+        description="API key sent as `Authorization: Bearer <key>` to genrm_server_url; None sends no key",
+    )
 
     # Bounds simultaneous GenRM HTTP requests from this process; callers beyond
     # the limit queue without bound. 0 or negative disables the cap.
@@ -215,7 +219,7 @@ class GenRMCompareResourcesServer(_OriginalGenRMCompareResourcesServer):
 
     def setup_webserver(self):
         normalized = _validate_and_setup_judge_endpoint(
-            "genrm_compare", self.config.genrm_server_url, self.config.genrm_model
+            "genrm_compare", self.config.genrm_server_url, self.config.genrm_model, api_key=self.config.genrm_api_key
         )
         self._genrm_chat_completions_url = f"{normalized}/v1/chat/completions"
 
@@ -324,6 +328,7 @@ class GenRMCompareResourcesServer(_OriginalGenRMCompareResourcesServer):
                         max_retries=1,
                         raise_on_context_length_error=True,
                         semaphore=self._genrm_endpoint_semaphore,
+                        api_key=self.config.genrm_api_key,
                     )
                     genrm_answer = _extract_chat_completion_text(response_json)
 

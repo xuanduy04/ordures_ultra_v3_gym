@@ -77,10 +77,13 @@ def _normalize_judge_server_url(judge_server_url: str, env_name: str = "") -> st
 # ---------------------------------------------------------------------------
 # Model-list fetch (for startup validation)
 # ---------------------------------------------------------------------------
-def _fetch_models_json_once(server_url: str) -> dict[str, Any]:
+def _fetch_models_json_once(server_url: str, api_key: Optional[str] = None) -> dict[str, Any]:
     """Fetch ``/v1/models`` once with retries. Returns the parsed JSON, or a
     ``{"status_code": [...], "text": [...]}`` failure record."""
     responses: dict[str, list] = {"status_code": [], "text": []}
+    headers = {"Accept": "application/json", "Connection": "close"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     attempt = 0
     while attempt < _MODELS_FETCH_MAX_ATTEMPTS:
         attempt += 1
@@ -88,7 +91,7 @@ def _fetch_models_json_once(server_url: str) -> dict[str, Any]:
         try:
             response = requests.get(
                 server_url,
-                headers={"Accept": "application/json", "Connection": "close"},
+                headers=headers,
                 timeout=_MODELS_FETCH_TIMEOUT,
                 stream=False,
                 verify=False,
@@ -208,6 +211,7 @@ def _validate_and_setup_judge_endpoint(
     env_name: str,
     judge_server_url: str,
     judge_model: str,
+    api_key: Optional[str] = None,
 ) -> str:
     """Normalize ``judge_server_url``, validate ``judge_model`` against
     ``/v1/models``, print confirmation, and return the normalized URL.
@@ -216,7 +220,7 @@ def _validate_and_setup_judge_endpoint(
     """
     normalized = _normalize_judge_server_url(judge_server_url, env_name=env_name)
     models_url = f"{normalized}/v1/models"
-    models_response = _fetch_models_json_once(models_url)
+    models_response = _fetch_models_json_once(models_url, api_key=api_key)
     if "status_code" in models_response:
         raise ValueError(f"Could not query '{models_url}'. Query attempt(s) returned: {models_response}")
     available_models = [model.get("id", "") for model in models_response.get("data", [])]
@@ -244,6 +248,7 @@ async def _post_chat_completions(
     max_retries: int = _MAX_RETRIES,
     raise_on_context_length_error: bool = False,
     semaphore: Optional[asyncio.Semaphore] = None,
+    api_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """POST a chat-completions request to the external judge with retry on 429/5xx.
 
@@ -260,6 +265,8 @@ async def _post_chat_completions(
     # must not expire the request. `sock_read` still guards a dead connection.
     timeout = ClientTimeout(total=None, sock_read=_REQUEST_TIMEOUT_SECONDS)
     headers = {"Content-Type": "application/json", "Connection": "close"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     attempt = 0
     connection_attempt = 0
     while attempt < max_retries:

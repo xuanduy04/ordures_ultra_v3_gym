@@ -57,6 +57,10 @@ class LLMJudgeWithGroundTruthConfig(BaseResourcesServerConfig):
         default=None,
         description="Extra chat-completions body fields (e.g. reasoning_effort, chat_template_kwargs) merged into every judge request",
     )
+    llm_judge_api_key: Optional[str] = Field(
+        default=None,
+        description="API key sent as `Authorization: Bearer <key>` to llm_judge_server_url; None sends no key",
+    )
     llm_judge_endpoint_max_concurrency: int = 512
     llm_judge_parse_retries: int = 3
 
@@ -148,7 +152,10 @@ where N is a single integer from 1 to 5."""
 
     def setup_webserver(self) -> FastAPI:
         normalized = _validate_and_setup_judge_endpoint(
-            "llm_judge_with_ground_truth", self.config.llm_judge_server_url, self.config.llm_judge_model
+            "llm_judge_with_ground_truth",
+            self.config.llm_judge_server_url,
+            self.config.llm_judge_model,
+            api_key=self.config.llm_judge_api_key,
         )
         self._llm_judge_chat_completions_url = f"{normalized}/v1/chat/completions"
 
@@ -232,6 +239,7 @@ where N is a single integer from 1 to 5."""
                     self._llm_judge_chat_completions_url,
                     payload,
                     semaphore=self._llm_judge_endpoint_semaphore,
+                    api_key=self.config.llm_judge_api_key,
                 )
             except TimeoutError:
                 break
