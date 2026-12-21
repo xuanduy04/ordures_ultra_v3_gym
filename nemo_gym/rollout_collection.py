@@ -1,9 +1,8 @@
-
 import asyncio
 import glob as glob_module
 import json
 import os
-from asyncio import Future, Semaphore
+from asyncio import Future, Semaphore, Task
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
@@ -563,6 +562,25 @@ Aggregate metrics: {aggregate_metrics_fpath}""")
         """
         We provide this function as a lower level interface for running rollout collection.
         """
+        return tqdm.as_completed(
+            self.start_examples(examples, head_server_config=head_server_config, semaphore=semaphore),
+            desc="Collecting rollouts",
+            miniters=10,
+            total=len(examples),
+            maxinterval=60,
+        )
+
+    def start_examples(
+        self,
+        examples: List[Dict],
+        head_server_config: Optional[BaseServerConfig] = None,
+        semaphore: Optional[Semaphore] = None,
+    ) -> List[Task]:  # pragma: no cover
+        """
+        Starts one task per example, each resolving to (row, result). Must be called from a running event loop.
+        This is for callers that watch the rollouts themselves, e.g. to cancel the ones that never finish;
+        `run_examples` iterates over the same tasks as they complete.
+        """
         server_client = self.setup_server_client(head_server_config)
         semaphore = semaphore or nullcontext()
 
@@ -582,13 +600,7 @@ Aggregate metrics: {aggregate_metrics_fpath}""")
                     raise
                 return row, await get_response_json(res)
 
-        return tqdm.as_completed(
-            map(_post_subroutine, examples),
-            desc="Collecting rollouts",
-            miniters=10,
-            total=len(examples),
-            maxinterval=60,
-        )
+        return [asyncio.ensure_future(_post_subroutine(row)) for row in examples]
 
     def setup_server_client(
         self, head_server_config: Optional[BaseServerConfig] = None

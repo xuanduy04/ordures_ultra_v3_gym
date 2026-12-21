@@ -1,10 +1,10 @@
-
 import asyncio
 import json
 import os
 import platform
 import shlex
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from glob import glob
 from importlib.metadata import entry_points
@@ -20,6 +20,7 @@ from time import sleep, time
 from typing import Dict, List, Optional, Tuple
 
 import psutil
+import requests
 import rich
 import uvicorn
 from devtools import pprint
@@ -383,6 +384,29 @@ rpc_client.h:203: Failed to connect to GCS within 60 seconds. GCS may have been 
             statuses.append((name, status))
 
         return statuses
+
+    def get_server_liveness_reports(self, timeout: float = 5) -> List[Tuple[str, str]]:
+        """
+        Queries the liveness route of every server. Returns (server name, report) pairs, where the report is the JSON
+        described in `nemo_gym.stall_diagnostics.get_liveness_report`, or the error if the server did not answer.
+        For a server with several workers, the report is the one of the worker that answered.
+        """
+
+        def _get_report(server_instance_display_config: ServerInstanceDisplayConfig) -> Tuple[str, str]:
+            name = server_instance_display_config.config_path
+            if not server_instance_display_config.url:
+                return name, "no url"
+
+            try:
+                with requests.Session() as session:
+                    # Query the server directly, like the aiohttp client that the servers use to call each other.
+                    session.trust_env = False
+                    return name, session.get(server_instance_display_config.url, timeout=timeout).text.strip()
+            except Exception as e:
+                return name, f"{type(e).__name__}: {e}"
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            return list(executor.map(_get_report, self._server_instance_display_configs))
 
 
 def run(

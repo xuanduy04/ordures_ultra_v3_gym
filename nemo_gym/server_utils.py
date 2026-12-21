@@ -1,6 +1,6 @@
-
 import asyncio
 import atexit
+import io
 import json
 import random
 import resource
@@ -57,10 +57,20 @@ from nemo_gym.global_config import (
     get_global_config_dict,
 )
 from nemo_gym.profiling import Profiler
+from nemo_gym.stall_diagnostics import (
+    get_liveness_report,
+    make_inflight_trace_config,
+    start_stall_diagnostics,
+    stop_stall_diagnostics,
+)
 
 
 _GLOBAL_AIOHTTP_CLIENT: Union[None, ClientSession] = None
 _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG: bool = False
+
+# Seconds to establish a new TCP connection. There is deliberately no total or read timeout on the global client:
+# a single model call legitimately takes tens of minutes.
+GLOBAL_AIOHTTP_SOCK_CONNECT_TIMEOUT_S = 60
 
 
 class GlobalAIOHTTPAsyncClientConfig(BaseModel):
@@ -99,8 +109,10 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
             limit=cfg.global_aiohttp_connector_limit // num_workers,
             limit_per_host=cfg.global_aiohttp_connector_limit_per_host // num_workers,
         ),
-        timeout=ClientTimeout(),
+        timeout=ClientTimeout(sock_connect=GLOBAL_AIOHTTP_SOCK_CONNECT_TIMEOUT_S),
         cookie_jar=DummyCookieJar(),
+        # Tracks the requests in flight per destination, see `nemo_gym.stall_diagnostics`.
+        trace_configs=[make_inflight_trace_config()],
     )
 
     global _GLOBAL_AIOHTTP_CLIENT
@@ -147,6 +159,36 @@ DISCONNECTED_CLIENT_OS_HELP_TEXT = """We've run into this issue in two different
 2. Depending on the serving framework and config, the server may be overloaded and is dropping connections.
     - Increase adapter server replicas."""
 
+# A request that keeps failing for this long is no longer retried: its last error is raised instead.
+REQUEST_RETRY_MAX_ELAPSED_S = 1800
+# At most one retry line is printed per this many seconds per process, on top of the periodic prints below.
+RETRY_LOG_MIN_INTERVAL_S = 10
+_LAST_RETRY_LOG_TIME: float = float("-inf")
+
+
+def _note_retry(url: str, error: Exception, retries: int, first_failure_time: float) -> None:
+    """
+    Called before a failed request is retried. Prints a throttled line so that retries are never silent, and raises
+    the error once the request has kept failing for `REQUEST_RETRY_MAX_ELAPSED_S`, so that a server that never
+    comes back fails its callers instead of blocking them forever.
+    """
+    global _LAST_RETRY_LOG_TIME
+
+    now = time.monotonic()
+    elapsed_s = now - first_failure_time
+    prefix = f"[request_retry url={url} error={type(error).__name__} retry={retries} elapsed_s={elapsed_s:.1f}]"
+    if elapsed_s > REQUEST_RETRY_MAX_ELAPSED_S:
+        print(
+            f"{prefix} Giving up: the request kept failing for over {REQUEST_RETRY_MAX_ELAPSED_S}s. "
+            f"Last error: {error!r}",
+            flush=True,
+        )
+        raise error
+
+    if now - _LAST_RETRY_LOG_TIME >= RETRY_LOG_MIN_INTERVAL_S:
+        _LAST_RETRY_LOG_TIME = now
+        print(f"{prefix} {error!r}. Sleeping for some seconds then retrying...", flush=True)
+
 
 async def request(
     method: str, url: str, _internal: bool = False, **kwargs: Unpack[_RequestOptions]
@@ -161,13 +203,17 @@ async def request(
     num_tries = 1
     retries = 0
     retry_start = time.monotonic()
+    # When this request first failed. Every attempt after that failed too, since a success returns.
+    first_failure_time: Optional[float] = None
     while True:
         try:
             return await client.request(method=method, url=url, **kwargs)
-        except ServerDisconnectedError:
+        except ServerDisconnectedError as e:
             global _NUM_SERVER_DISCONNECTED_ERROR
             _NUM_SERVER_DISCONNECTED_ERROR += 1
             retries += 1
+            first_failure_time = first_failure_time or time.monotonic()
+            _note_retry(url, e, retries, first_failure_time)
             if _NUM_SERVER_DISCONNECTED_ERROR % DISCONNECTED_CLIENT_OS_PRINT_INTERVAL == 0:
                 print(
                     f"[request_retry url={url} error=ServerDisconnectedError retry={retries} elapsed_s={time.monotonic() - retry_start:.1f}] "
@@ -176,10 +222,12 @@ async def request(
                 )
 
             await asyncio.sleep(random.random() * 10)
-        except ClientOSError:
+        except ClientOSError as e:
             global _NUM_CLIENT_OS_ERROR
             _NUM_CLIENT_OS_ERROR += 1
             retries += 1
+            first_failure_time = first_failure_time or time.monotonic()
+            _note_retry(url, e, retries, first_failure_time)
             if _NUM_CLIENT_OS_ERROR % DISCONNECTED_CLIENT_OS_PRINT_INTERVAL == 0:
                 print(
                     f"[request_retry url={url} error=ClientOSError retry={retries} elapsed_s={time.monotonic() - retry_start:.1f}] "
@@ -196,12 +244,19 @@ async def request(
             if not _internal:
                 print(
                     f"Hit an exception while making a request (try {num_tries}): {type(e)}: {e} "
-                    f"Sleeping for some seconds then retrying..."
+                    f"Sleeping for some seconds then retrying...",
+                    flush=True,
                 )
                 if num_tries >= MAX_NUM_TRIES:
                     raise e
 
                 num_tries += 1
+            else:
+                # Nothing shuts the servers down when an internal call keeps failing, so these retries are printed and
+                # bounded in time like the ones above, instead of looping silently forever.
+                retries += 1
+                first_failure_time = first_failure_time or time.monotonic()
+                _note_retry(url, e, retries, first_failure_time)
 
             await asyncio.sleep(random.random() * 10)
 
@@ -367,7 +422,8 @@ class BaseServer(BaseModel):
     def setup_liveness(self, app: FastAPI) -> None:
         @app.get("/", include_in_schema=False)
         async def _liveness():
-            return {"status": "ok"}
+            # Also reports how long the event loop was blocked and which outbound requests this process is waiting on.
+            return get_liveness_report()
 
 
 class ProfilingMiddlewareInputConfig(BaseModel):
@@ -545,6 +601,21 @@ repr(e): {repr(e)}"""
             profiler.dump()
             return Response()
 
+    def setup_stall_diagnostics(self, app: FastAPI) -> None:  # pragma: no cover
+        # Started from the lifespan so that every uvicorn worker process watches its own event loop.
+        main_app_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan_wrapper(app):
+            start_stall_diagnostics(self.config.name)
+            try:
+                async with main_app_lifespan(app) as maybe_state:
+                    yield maybe_state
+            finally:
+                stop_stall_diagnostics()
+
+        app.router.lifespan_context = lifespan_wrapper
+
     def set_ulimit(self, target_soft_limit: int = 65535):  # pragma: no cover
         # From https://github.com/vllm-project/vllm/blob/fed8a9b107df3e27d57728c6911c7d308b871477/vllm/utils/__init__.py#L2790
         resource_type = resource.RLIMIT_NOFILE
@@ -601,6 +672,12 @@ repr(e): {repr(e)}"""
 
     @classmethod
     def run_webserver(cls) -> Optional[FastAPI]:  # pragma: no cover
+        # The server output is piped into `tee` when a log dir is set, which makes Python block-buffer stdout: a print
+        # would only show up once 8 KB have accumulated. Flush every line instead, so the logs show what a server is
+        # doing when it stalls. Applies to every uvicorn worker process, since each one runs this function.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(line_buffering=True)
+
         global_config_dict = get_global_config_dict()
 
         initialize_ray()
@@ -619,6 +696,7 @@ repr(e): {repr(e)}"""
 
         app = server.setup_webserver()
         server.setup_liveness(app)
+        server.setup_stall_diagnostics(app)
         server.set_ulimit()
         server.prefix_server_logs()
         server.setup_exception_middleware(app)
