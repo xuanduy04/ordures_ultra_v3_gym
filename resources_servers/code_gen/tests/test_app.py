@@ -174,10 +174,10 @@ class TestApp:
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         # LCB code extraction only accepts fenced code blocks.
-        assert res.reward == 0.0 and res.extracted_model_output and not res.extracted_model_code
+        assert res.reward == -0.1 and res.extracted_model_output and not res.extracted_model_code
 
     async def test_verify_syntax_error(self, code_gen_resources_server_client: TestClient) -> None:
-        """Code has a syntax error -> should report ERROR and reward 0.0"""
+        """Code has a syntax error -> should report ERROR and reward -0.1"""
         response = NeMoGymResponse(
             id="resp_syntax_error",
             created_at=0.0,
@@ -215,7 +215,7 @@ class TestApp:
         )
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert (
-            res.reward == 0.0
+            res.reward == -0.1
             and res.metadata["error_message"] == "Error during testing: '(' was never closed (<string>, line 1)"
         )
 

@@ -1,4 +1,4 @@
-from asyncio import Semaphore
+from asyncio import Semaphore, gather
 from time import time
 from typing import Any, Dict, List, Optional, Union
 
@@ -27,8 +27,7 @@ from nemo_gym.reward_profile import (
 class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
     num_processes: int
     unit_test_timeout_secs: int
-    debug: bool
-    reasoning_format_penalty: float = 0.0
+    debug: bool = False
     binary_rewards: bool = False
 
 
@@ -138,7 +137,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             # A response existed but had no usable text -> model failure
             return CompCodingVerifyResponse(
                 **body.model_dump(),
-                reward=0.0,
+                reward=-0.1,
                 difficulty=difficulty,
             )
 
@@ -149,50 +148,69 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         if not code:
             return CompCodingVerifyResponse(
                 **body.model_dump(),
-                reward=0.0,
+                reward=-0.1,
                 extracted_model_output=model_out,
                 difficulty=difficulty,
             )
 
-        # 4) run (no sandbox)
-        async with self._semaphore:
-            """
-            Sample looks like this:
-            ```json
-            {
-                "input_output": "{\"inputs\": [...], ...}",
-            }
-            ```
-            `input_output` looks like this:
-            ```json
-            {
-                "inputs": [
-                    "6\n4 13 2 3 2 6",
-                    ...
-                ],
-                "outputs": [
-                    "4 30 2 13 2 13",
-                    ...
-                ],
-                "fn_name": null
-            }
-            ```
-            """
-
-            # We can directly measure here since we are inside the semaphore.
-            start_time = time()
-
-            task_args = (
-                {"input_output": tests.model_dump_json()},  # sample
-                code,  # generation
-                self.config.unit_test_timeout_secs,  # timeout
-                self.config.debug,  # debug
+        try:
+            compile(code, "<string>", "exec")
+        except Exception as e:
+            return CompCodingVerifyResponse(
+                **body.model_dump(),
+                reward=-0.1,
+                extracted_model_output=model_out,
+                extracted_model_code=code,
+                metadata={"error_code": -4, "error_message": f"Error during testing: {e}"},
+                difficulty=difficulty,
             )
 
-            future = check_correctness_remote.remote(*task_args)
-            result, metadata = await future
+        # 4) run (no sandbox)
+        async def run_unit_test(test_input, test_output):
+            async with self._semaphore:
+                """
+                Sample looks like this:
+                ```json
+                {
+                    "input_output": "{\"inputs\": [...], ...}",
+                }
+                ```
+                `input_output` looks like this:
+                ```json
+                {
+                    "inputs": [
+                        "6\n4 13 2 3 2 6",
+                        ...
+                    ],
+                    "outputs": [
+                        "4 30 2 13 2 13",
+                        ...
+                    ],
+                    "fn_name": null
+                }
+                ```
+                """
 
-            unit_tests_time_taken = time() - start_time
+                # We can directly measure here since we are inside the semaphore.
+                start_time = time()
+
+                test = UnitTests(inputs=[test_input], outputs=[test_output], fn_name=tests.fn_name)
+                task_args = (
+                    {"input_output": test.model_dump_json()},  # sample
+                    code,  # generation
+                    self.config.unit_test_timeout_secs,  # timeout
+                    self.config.debug,  # debug
+                )
+
+                future = check_correctness_remote.remote(*task_args)
+                test_result, test_metadata = await future
+
+                return test_result[-1], test_metadata, time() - start_time
+
+        outcomes = await gather(*map(run_unit_test, tests.inputs, tests.outputs))
+        result = [r for r, _, _ in outcomes]
+        metadata = next((m for r, m, _ in outcomes if r != True), None)
+        unit_tests_time_taken = sum(t for _, _, t in outcomes)
 
         has_violation = self._has_reasoning_format_violation(body.response)
         if self.config.binary_rewards:
@@ -203,7 +221,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
 
         return CompCodingVerifyResponse(
             **body.model_dump(),
-            reward=self.config.reasoning_format_penalty if has_violation else reward,
+            reward=reward,
             extracted_model_output=model_out,
             extracted_model_code=code,
             result=result,
